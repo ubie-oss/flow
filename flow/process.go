@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,12 @@ const (
 	imageRewriteRegexTemplate            = "%s:(?<version>[a-zA-Z0-9-_+.]*)"
 	additionalRewriteKeysRegexTemplate   = "%s: +\"?(?<version>[a-zA-Z0-9-_+.]*)\"?"
 	additionalRewritePrefixRegexTemplate = "%s(?<version>[a-zA-Z0-9-_+.]*)"
+)
+
+const (
+	// autoMergeLabel marks the manifests whose PRs get auto-merge in the reserve mode.
+	autoMergeLabel      = "automerge"
+	autoMergeCommitBody = "Auto-merged by flow"
 )
 
 // Merge commit regex.
@@ -124,45 +131,63 @@ func (f *Flow) processAttempt(ctx context.Context, client *github.Client, app *A
 		return err
 	}
 
-	if !manifest.CommitWithoutPR {
-		url, err := release.CreatePR(ctx, client)
-		if err != nil {
-			slog.Error("Error submitting PR", "error", err)
-			return err
-		}
-		*prs = append(*prs, PullRequest{
-			env: manifest.Env,
-			url: *url,
-		})
-
-		if f.enableAutoMerge && url != nil {
-			parts := strings.Split(*url, "/")
-			// Extract repository owner and name from the URL
-			// URL format: https://github.com/{owner}/{repo}/pull/{number}
-			if len(parts) < 5 {
-				slog.Error("Invalid PR URL format", "url", *url)
-				return fmt.Errorf("invalid PR URL format: %s", *url)
-			}
-			prNumber, err := strconv.Atoi(parts[len(parts)-1])
-			if err != nil {
-				slog.Error("Error extracting PR number from URL", "url", *url, "error", err)
-				return fmt.Errorf("error extracting PR number from URL %s: %w", *url, err)
-			}
-			repoOwner := parts[len(parts)-4]
-			repoName := parts[len(parts)-3]
-
-			_, _, err = client.PullRequests.Merge(ctx, repoOwner, repoName, prNumber, "Auto-merged by flow", &github.PullRequestOptions{
-				MergeMethod: "squash",
-			})
-			if err != nil {
-				slog.Error("Error merging PR", "pr_number", prNumber, "error", err)
-				return fmt.Errorf("error merging PR #%d: %w", prNumber, err)
-			} else {
-				slog.Info("Successfully auto-merged PR", "pr_number", prNumber)
-			}
-		}
+	if manifest.CommitWithoutPR {
+		return nil
 	}
+
+	pr, err := release.CreatePullRequest(ctx, client)
+	if err != nil {
+		slog.Error("Error submitting PR", "error", err)
+		return err
+	}
+	*prs = append(*prs, PullRequest{
+		env: manifest.Env,
+		url: pr.GetHTMLURL(),
+	})
+
+	if !f.enableAutoMerge {
+		return nil
+	}
+	repo := release.GetRepo()
+	if f.autoMergeMode == autoMergeModeReserve {
+		// Never return an error here: the PR exists, and a retry would only open another one.
+		if !slices.Contains(manifest.Labels, autoMergeLabel) {
+			slog.Info("Skipping auto-merge for a manifest without the label", "label", autoMergeLabel, "url", pr.GetHTMLURL())
+			return nil
+		}
+		reserveAutoMerge(ctx, client, repo.SourceOwner, repo.SourceRepo, pr)
+		return nil
+	}
+
+	_, _, err = client.PullRequests.Merge(ctx, repo.SourceOwner, repo.SourceRepo, pr.GetNumber(), autoMergeCommitBody, &github.PullRequestOptions{
+		MergeMethod: "squash",
+	})
+	if err != nil {
+		slog.Error("Error merging PR", "pr_number", pr.GetNumber(), "error", err)
+		return fmt.Errorf("error merging PR #%d: %w", pr.GetNumber(), err)
+	}
+	slog.Info("Successfully auto-merged PR", "pr_number", pr.GetNumber())
 	return nil
+}
+
+// reserveAutoMerge turns on auto-merge for pr. GitHub refuses that when pr can already be
+// merged, so it then merges pr right away. Failures are only logged.
+func reserveAutoMerge(ctx context.Context, client *github.Client, owner, repo string, pr *github.PullRequest) {
+	err := gitbot.EnableAutoMerge(ctx, client, pr.GetNodeID(), "SQUASH", autoMergeCommitBody)
+	if err == nil {
+		slog.Info("Enabled auto-merge for PR", "url", pr.GetHTMLURL())
+		return
+	}
+	slog.Info("Could not enable auto-merge, merging PR now", "url", pr.GetHTMLURL(), "error", err)
+
+	_, _, err = client.PullRequests.Merge(ctx, owner, repo, pr.GetNumber(), autoMergeCommitBody, &github.PullRequestOptions{
+		MergeMethod: "squash",
+	})
+	if err != nil {
+		slog.Error("Error merging PR; it is left open", "url", pr.GetHTMLURL(), "error", err)
+		return
+	}
+	slog.Info("Successfully auto-merged PR", "url", pr.GetHTMLURL())
 }
 
 func shouldProcess(m Manifest, version string) bool {
