@@ -23,6 +23,7 @@ type Release interface {
 	MakeChangeFunc(ctx context.Context, client *github.Client, filePath, regexText string, evaluator regexp2.MatchEvaluator)
 	Commit(ctx context.Context, client *github.Client) error
 	CreatePR(ctx context.Context, client *github.Client) (*string, error)
+	CreatePullRequest(ctx context.Context, client *github.Client) (*github.PullRequest, error)
 
 	GetRepo() *Repo
 	SetRepo(repo Repo)
@@ -89,6 +90,16 @@ func (r *release) Commit(ctx context.Context, client *github.Client) error {
 }
 
 func (r *release) CreatePR(ctx context.Context, client *github.Client) (*string, error) {
+	pr, err := r.createPR(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	return github.Ptr(pr.GetHTMLURL()), nil
+}
+
+// CreatePullRequest is CreatePR that returns the created pull request itself,
+// for callers that need its number or node ID.
+func (r *release) CreatePullRequest(ctx context.Context, client *github.Client) (*github.PullRequest, error) {
 	return r.createPR(ctx, client)
 }
 

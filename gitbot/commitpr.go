@@ -73,7 +73,7 @@ func (r *release) pushCommit(ctx context.Context, client *github.Client, ref *gi
 	return err
 }
 
-func (r *release) createPR(ctx context.Context, client *github.Client) (*string, error) {
+func (r *release) createPR(ctx context.Context, client *github.Client) (*github.PullRequest, error) {
 	newPR := &github.NewPullRequest{
 		Title:               github.Ptr(r.message),
 		Head:                github.Ptr(r.repo.CommitBranch),
@@ -96,7 +96,7 @@ func (r *release) createPR(ctx context.Context, client *github.Client) (*string,
 		slog.Error("Error adding assignees", "error", err)
 	}
 
-	return github.Ptr(pr.GetHTMLURL()), nil
+	return pr, nil
 }
 
 func (r *release) addLabels(ctx context.Context, client *github.Client, prNumber int) error {

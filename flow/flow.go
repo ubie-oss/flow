@@ -24,8 +24,19 @@ type Flow struct {
 	githubAppPrivateKey   *string
 	enableVersionQuote    bool
 	enableAutoMerge       bool
+	autoMergeMode         string
 	maxRetries            int
 }
+
+// Values of FLOW_AUTO_MERGE_MODE. It takes effect only with FLOW_ENABLE_AUTO_MERGE=true.
+const (
+	// autoMergeModeImmediate merges the PR right after creating it, and retries the whole
+	// rollout with a new branch and PR when the merge fails. This is the default.
+	autoMergeModeImmediate = "immediate"
+	// autoMergeModeReserve turns on GitHub auto-merge for the PR so GitHub merges it after
+	// its required checks pass. A failure to merge never creates another PR.
+	autoMergeModeReserve = "reserve"
+)
 
 func New(c *Config) (*Flow, error) {
 	cfg = c
@@ -37,6 +48,14 @@ func New(c *Config) (*Flow, error) {
 	githubAppPrivateKey := os.Getenv("FLOW_GITHUB_APP_PRIVATE_KEY")
 	f.enableVersionQuote = os.Getenv("FLOW_ENABLE_VERSION_QUOTE") == "true"
 	f.enableAutoMerge = os.Getenv("FLOW_ENABLE_AUTO_MERGE") == "true"
+	switch mode := os.Getenv("FLOW_AUTO_MERGE_MODE"); mode {
+	case "", autoMergeModeImmediate:
+		f.autoMergeMode = autoMergeModeImmediate
+	case autoMergeModeReserve:
+		f.autoMergeMode = autoMergeModeReserve
+	default:
+		return nil, fmt.Errorf("invalid value for FLOW_AUTO_MERGE_MODE: %q (want %q or %q)", mode, autoMergeModeImmediate, autoMergeModeReserve)
+	}
 	f.githubToken = &githubToken
 
 	// Set maxRetries: config file > environment variable > default (3)
