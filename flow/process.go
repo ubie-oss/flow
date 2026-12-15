@@ -171,23 +171,28 @@ func (f *Flow) processAttempt(ctx context.Context, client *github.Client, app *A
 }
 
 // reserveAutoMerge turns on auto-merge for pr. GitHub refuses that when pr can already be
-// merged, so it then merges pr right away. Failures are only logged.
+// merged, so it then merges pr right away. Both calls are pinned to the head commit that
+// flow pushed, so another commit pushed to the branch meanwhile is not merged.
+// Failures are only logged.
 func reserveAutoMerge(ctx context.Context, client *github.Client, owner, repo string, pr *github.PullRequest) {
-	err := gitbot.EnableAutoMerge(ctx, client, pr.GetNodeID(), "SQUASH", autoMergeCommitBody)
-	if err == nil {
+	head := pr.GetHead().GetSHA()
+	reserveErr := gitbot.EnableAutoMerge(ctx, client, pr.GetNodeID(), "SQUASH", autoMergeCommitBody, head)
+	if reserveErr == nil {
 		slog.Info("Enabled auto-merge for PR", "url", pr.GetHTMLURL())
 		return
 	}
-	slog.Info("Could not enable auto-merge, merging PR now", "url", pr.GetHTMLURL(), "error", err)
 
-	_, _, err = client.PullRequests.Merge(ctx, owner, repo, pr.GetNumber(), autoMergeCommitBody, &github.PullRequestOptions{
+	_, _, mergeErr := client.PullRequests.Merge(ctx, owner, repo, pr.GetNumber(), autoMergeCommitBody, &github.PullRequestOptions{
 		MergeMethod: "squash",
+		SHA:         head,
 	})
-	if err != nil {
-		slog.Error("Error merging PR; it is left open", "url", pr.GetHTMLURL(), "error", err)
+	if mergeErr != nil {
+		slog.Error("Could not enable auto-merge or merge PR; it is left open",
+			"url", pr.GetHTMLURL(), "reserve_error", reserveErr, "merge_error", mergeErr)
 		return
 	}
-	slog.Info("Successfully auto-merged PR", "url", pr.GetHTMLURL())
+	slog.Info("Merged PR right away because auto-merge could not be enabled",
+		"url", pr.GetHTMLURL(), "reserve_error", reserveErr)
 }
 
 func shouldProcess(m Manifest, version string) bool {

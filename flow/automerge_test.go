@@ -1,10 +1,12 @@
 package flow
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,16 +19,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// headSHA is the head commit of the pull request that fakeGitHub opens.
+const headSHA = "new"
+
 // fakeGitHub serves the GitHub API calls processAttempt makes and counts them.
 type fakeGitHub struct {
-	graphqlErrors []string // returned by the auto-merge mutation, if any
-	mergeStatus   int      // status of the REST merge call
+	graphqlErrors []string       // returned by the auto-merge mutation, if any
+	graphqlBody   map[string]any // replaces the whole mutation response, if set
+	mergeStatus   int            // status of the REST merge call
 
 	mu        sync.Mutex
 	pulls     int
 	graphql   int
 	merges    int
 	variables map[string]any
+	mergeSHA  string
 }
 
 func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +64,7 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ref": "refs/heads/rollout", "object": map[string]any{"sha": "new"}})
 	case r.Method == http.MethodPost && path == "/repos/o/r/pulls":
 		g.pulls++
-		writeJSON(w, map[string]any{"number": 7, "node_id": "PR_7", "html_url": "https://github.com/o/r/pull/7"})
+		writeJSON(w, map[string]any{"number": 7, "node_id": "PR_7", "html_url": "https://github.com/o/r/pull/7", "head": map[string]any{"sha": headSHA}})
 	case r.Method == http.MethodPost && path == "/repos/o/r/issues/7/labels":
 		writeJSON(w, []any{})
 	case r.Method == http.MethodPost && path == "/graphql":
@@ -67,17 +74,28 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		g.variables = body.Variables
-		errs := []map[string]any{}
-		for _, m := range g.graphqlErrors {
-			errs = append(errs, map[string]any{"message": m})
+		if g.graphqlBody != nil {
+			writeJSON(w, g.graphqlBody)
+			return
 		}
-		resp := map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": nil}}
-		if len(errs) > 0 {
-			resp["errors"] = errs
+		if len(g.graphqlErrors) > 0 {
+			errs := []map[string]any{}
+			for _, m := range g.graphqlErrors {
+				errs = append(errs, map[string]any{"message": m})
+			}
+			writeJSON(w, map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": nil}, "errors": errs})
+			return
 		}
-		writeJSON(w, resp)
+		writeJSON(w, map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": map[string]any{
+			"pullRequest": map[string]any{"autoMergeRequest": map[string]any{"enabledAt": "2026-12-15T00:00:00Z"}},
+		}}})
 	case r.Method == http.MethodPut && path == "/repos/o/r/pulls/7/merge":
 		g.merges++
+		var body struct {
+			SHA string `json:"sha"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		g.mergeSHA = body.SHA
 		w.WriteHeader(g.mergeStatus)
 		writeJSON(w, map[string]any{"merged": g.mergeStatus == http.StatusOK, "message": "merge result"})
 	default:
@@ -97,10 +115,12 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 		mode          string
 		labels        []string
 		graphqlErrors []string
+		graphqlBody   map[string]any
 		mergeStatus   int
 		wantErr       bool
 		wantGraphQL   int
 		wantMerges    int
+		wantErrorLog  bool // one ERROR record carries both the reserve and the merge error
 	}{
 		{
 			name:        "reserve: auto-merge is turned on",
@@ -126,6 +146,34 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 			mergeStatus:   http.StatusMethodNotAllowed,
 			wantGraphQL:   1,
 			wantMerges:    1,
+			wantErrorLog:  true,
+		},
+		{
+			name:        "reserve: a null payload is not taken as auto-merge enabled",
+			mode:        autoMergeModeReserve,
+			labels:      []string{autoMergeLabel},
+			graphqlBody: map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": nil}},
+			mergeStatus: http.StatusOK,
+			wantGraphQL: 1,
+			wantMerges:  1,
+		},
+		{
+			name:        "reserve: null data is not taken as auto-merge enabled",
+			mode:        autoMergeModeReserve,
+			labels:      []string{autoMergeLabel},
+			graphqlBody: map[string]any{"data": nil},
+			mergeStatus: http.StatusOK,
+			wantGraphQL: 1,
+			wantMerges:  1,
+		},
+		{
+			name:        "reserve: an empty response is not taken as auto-merge enabled",
+			mode:        autoMergeModeReserve,
+			labels:      []string{autoMergeLabel},
+			graphqlBody: map[string]any{},
+			mergeStatus: http.StatusOK,
+			wantGraphQL: 1,
+			wantMerges:  1,
 		},
 		{
 			name:        "reserve: manifests without the label are not merged",
@@ -144,7 +192,12 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg = &Config{GitAuthor: GitAuthor{Name: "flow", Email: "flow@example.com"}}
-			gh := &fakeGitHub{graphqlErrors: tt.graphqlErrors, mergeStatus: tt.mergeStatus}
+			var logs bytes.Buffer
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(prevLogger)
+
+			gh := &fakeGitHub{graphqlErrors: tt.graphqlErrors, graphqlBody: tt.graphqlBody, mergeStatus: tt.mergeStatus}
 			srv := httptest.NewServer(gh)
 			defer srv.Close()
 
@@ -172,9 +225,44 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 			if tt.wantGraphQL > 0 {
 				assert.Equal(t, "PR_7", gh.variables["pullRequestId"])
 				assert.Equal(t, "SQUASH", gh.variables["mergeMethod"])
+				assert.Equal(t, headSHA, gh.variables["expectedHeadOid"])
 			}
+			if tt.wantMerges > 0 {
+				// The reserve mode pins the merge to flow's commit; the immediate mode is unchanged.
+				wantSHA := ""
+				if tt.mode == autoMergeModeReserve {
+					wantSHA = headSHA
+				}
+				assert.Equal(t, wantSHA, gh.mergeSHA)
+			}
+			assert.Equal(t, tt.wantErrorLog, hasErrorLogWith(t, logs.Bytes(), "reserve_error", "merge_error"))
 		})
 	}
+}
+
+// hasErrorLogWith reports whether one ERROR record in the JSON log has all the keys.
+func hasErrorLogWith(t *testing.T, log []byte, keys ...string) bool {
+	t.Helper()
+	for line := range bytes.SplitSeq(bytes.TrimSpace(log), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal(line, &rec))
+		if rec["level"] != "ERROR" {
+			continue
+		}
+		found := true
+		for _, k := range keys {
+			if _, ok := rec[k]; !ok {
+				found = false
+			}
+		}
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 func TestNewAutoMergeMode(t *testing.T) {
