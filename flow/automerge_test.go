@@ -26,7 +26,10 @@ const headSHA = "new"
 type fakeGitHub struct {
 	graphqlErrors []string       // returned by the auto-merge mutation, if any
 	graphqlBody   map[string]any // replaces the whole mutation response, if set
+	graphqlStatus int            // HTTP status of the mutation, if not 200
 	mergeStatus   int            // status of the REST merge call
+	noHeadSHA     bool           // the created PR carries no head commit
+	noNodeID      bool           // the created PR carries no node ID
 
 	mu        sync.Mutex
 	pulls     int
@@ -64,7 +67,14 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ref": "refs/heads/rollout", "object": map[string]any{"sha": "new"}})
 	case r.Method == http.MethodPost && path == "/repos/o/r/pulls":
 		g.pulls++
-		writeJSON(w, map[string]any{"number": 7, "node_id": "PR_7", "html_url": "https://github.com/o/r/pull/7", "head": map[string]any{"sha": headSHA}})
+		pr := map[string]any{"number": 7, "node_id": "PR_7", "html_url": "https://github.com/o/r/pull/7", "head": map[string]any{"sha": headSHA}}
+		if g.noHeadSHA {
+			pr["head"] = map[string]any{}
+		}
+		if g.noNodeID {
+			delete(pr, "node_id")
+		}
+		writeJSON(w, pr)
 	case r.Method == http.MethodPost && path == "/repos/o/r/issues/7/labels":
 		writeJSON(w, []any{})
 	case r.Method == http.MethodPost && path == "/graphql":
@@ -74,6 +84,11 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		g.variables = body.Variables
+		if g.graphqlStatus != 0 {
+			w.WriteHeader(g.graphqlStatus)
+			writeJSON(w, map[string]any{"message": http.StatusText(g.graphqlStatus)})
+			return
+		}
 		if g.graphqlBody != nil {
 			writeJSON(w, g.graphqlBody)
 			return
@@ -110,17 +125,22 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func TestProcessAttemptAutoMerge(t *testing.T) {
+	mergeable := []string{"Pull request Pull request is in clean status"}
 	tests := []struct {
 		name          string
 		mode          string
 		labels        []string
 		graphqlErrors []string
 		graphqlBody   map[string]any
+		graphqlStatus int
 		mergeStatus   int
+		noHeadSHA     bool
+		noNodeID      bool
 		wantErr       bool
 		wantGraphQL   int
 		wantMerges    int
-		wantErrorLog  bool // one ERROR record carries both the reserve and the merge error
+		wantErrorLog  []string // keys of the only ERROR record besides time, level and msg; nil for none
+		wantMergedNow bool     // an INFO record says the PR was merged right away
 	}{
 		{
 			name:        "reserve: auto-merge is turned on",
@@ -130,50 +150,114 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 			wantGraphQL: 1,
 		},
 		{
-			name:          "reserve: merges now when GitHub refuses auto-merge",
+			name:          "reserve: merges now when the PR is in clean status",
 			mode:          autoMergeModeReserve,
 			labels:        []string{autoMergeLabel},
-			graphqlErrors: []string{"Pull request is in clean status"},
+			graphqlErrors: mergeable,
 			mergeStatus:   http.StatusOK,
 			wantGraphQL:   1,
 			wantMerges:    1,
+			wantMergedNow: true,
+		},
+		{
+			name:          "reserve: merges now when the PR is in unstable status",
+			mode:          autoMergeModeReserve,
+			labels:        []string{autoMergeLabel},
+			graphqlErrors: []string{"Pull request Pull request is in unstable status"},
+			mergeStatus:   http.StatusOK,
+			wantGraphQL:   1,
+			wantMerges:    1,
+			wantMergedNow: true,
+		},
+		{
+			name:          "reserve: merges now when the PR is in has_hooks status",
+			mode:          autoMergeModeReserve,
+			labels:        []string{autoMergeLabel},
+			graphqlErrors: []string{"Pull request Pull request is in HAS_HOOKS status"},
+			mergeStatus:   http.StatusOK,
+			wantGraphQL:   1,
+			wantMerges:    1,
+			wantMergedNow: true,
 		},
 		{
 			name:          "reserve: a failed merge does not fail the attempt",
 			mode:          autoMergeModeReserve,
 			labels:        []string{autoMergeLabel},
-			graphqlErrors: []string{"Pull request is in clean status"},
+			graphqlErrors: mergeable,
 			mergeStatus:   http.StatusMethodNotAllowed,
 			wantGraphQL:   1,
 			wantMerges:    1,
-			wantErrorLog:  true,
+			wantErrorLog:  []string{"url", "reserve_error", "merge_error"},
 		},
 		{
-			name:        "reserve: a null payload is not taken as auto-merge enabled",
-			mode:        autoMergeModeReserve,
-			labels:      []string{autoMergeLabel},
-			graphqlBody: map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": nil}},
-			mergeStatus: http.StatusOK,
-			wantGraphQL: 1,
-			wantMerges:  1,
+			name:          "reserve: does not merge when the repository disallows auto-merge",
+			mode:          autoMergeModeReserve,
+			labels:        []string{autoMergeLabel},
+			graphqlErrors: []string{"Pull request Auto merge is not allowed for this repository"},
+			mergeStatus:   http.StatusOK,
+			wantGraphQL:   1,
+			wantErrorLog:  []string{"url", "reserve_error"},
 		},
 		{
-			name:        "reserve: null data is not taken as auto-merge enabled",
-			mode:        autoMergeModeReserve,
-			labels:      []string{autoMergeLabel},
-			graphqlBody: map[string]any{"data": nil},
-			mergeStatus: http.StatusOK,
-			wantGraphQL: 1,
-			wantMerges:  1,
+			name:          "reserve: does not merge when GitHub refuses for another reason too",
+			mode:          autoMergeModeReserve,
+			labels:        []string{autoMergeLabel},
+			graphqlErrors: append([]string{"Resource not accessible by integration"}, mergeable...),
+			mergeStatus:   http.StatusOK,
+			wantGraphQL:   1,
+			wantErrorLog:  []string{"url", "reserve_error"},
 		},
 		{
-			name:        "reserve: an empty response is not taken as auto-merge enabled",
-			mode:        autoMergeModeReserve,
-			labels:      []string{autoMergeLabel},
-			graphqlBody: map[string]any{},
-			mergeStatus: http.StatusOK,
-			wantGraphQL: 1,
-			wantMerges:  1,
+			name:          "reserve: does not merge when the GraphQL API fails",
+			mode:          autoMergeModeReserve,
+			labels:        []string{autoMergeLabel},
+			graphqlStatus: http.StatusBadGateway,
+			mergeStatus:   http.StatusOK,
+			wantGraphQL:   1,
+			wantErrorLog:  []string{"url", "reserve_error"},
+		},
+		{
+			name:         "reserve: does not merge on a null payload",
+			mode:         autoMergeModeReserve,
+			labels:       []string{autoMergeLabel},
+			graphqlBody:  map[string]any{"data": map[string]any{"enablePullRequestAutoMerge": nil}},
+			mergeStatus:  http.StatusOK,
+			wantGraphQL:  1,
+			wantErrorLog: []string{"url", "reserve_error"},
+		},
+		{
+			name:         "reserve: does not merge on null data",
+			mode:         autoMergeModeReserve,
+			labels:       []string{autoMergeLabel},
+			graphqlBody:  map[string]any{"data": nil},
+			mergeStatus:  http.StatusOK,
+			wantGraphQL:  1,
+			wantErrorLog: []string{"url", "reserve_error"},
+		},
+		{
+			name:         "reserve: does not merge on an empty response",
+			mode:         autoMergeModeReserve,
+			labels:       []string{autoMergeLabel},
+			graphqlBody:  map[string]any{},
+			mergeStatus:  http.StatusOK,
+			wantGraphQL:  1,
+			wantErrorLog: []string{"url", "reserve_error"},
+		},
+		{
+			name:         "reserve: calls nothing when the head commit is unknown",
+			mode:         autoMergeModeReserve,
+			labels:       []string{autoMergeLabel},
+			mergeStatus:  http.StatusOK,
+			noHeadSHA:    true,
+			wantErrorLog: []string{"url", "head_sha", "node_id"},
+		},
+		{
+			name:         "reserve: calls nothing when the node ID is unknown",
+			mode:         autoMergeModeReserve,
+			labels:       []string{autoMergeLabel},
+			mergeStatus:  http.StatusOK,
+			noNodeID:     true,
+			wantErrorLog: []string{"url", "head_sha", "node_id"},
 		},
 		{
 			name:        "reserve: manifests without the label are not merged",
@@ -181,25 +265,31 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 			mergeStatus: http.StatusOK,
 		},
 		{
-			name:        "immediate: a failed merge fails the attempt",
-			mode:        autoMergeModeImmediate,
-			mergeStatus: http.StatusMethodNotAllowed,
-			wantErr:     true,
-			wantMerges:  1,
+			name:         "immediate: a failed merge fails the attempt",
+			mode:         autoMergeModeImmediate,
+			mergeStatus:  http.StatusMethodNotAllowed,
+			wantErr:      true,
+			wantMerges:   1,
+			wantErrorLog: []string{"pr_number", "error"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			prevCfg := cfg
+			t.Cleanup(func() { cfg = prevCfg })
 			cfg = &Config{GitAuthor: GitAuthor{Name: "flow", Email: "flow@example.com"}}
 			var logs bytes.Buffer
 			prevLogger := slog.Default()
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			defer slog.SetDefault(prevLogger)
 
-			gh := &fakeGitHub{graphqlErrors: tt.graphqlErrors, graphqlBody: tt.graphqlBody, mergeStatus: tt.mergeStatus}
+			gh := &fakeGitHub{
+				graphqlErrors: tt.graphqlErrors, graphqlBody: tt.graphqlBody, graphqlStatus: tt.graphqlStatus,
+				mergeStatus: tt.mergeStatus, noHeadSHA: tt.noHeadSHA, noNodeID: tt.noNodeID,
+			}
 			srv := httptest.NewServer(gh)
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 
 			client := github.NewClient(nil)
 			base, err := url.Parse(srv.URL + "/")
@@ -235,37 +325,60 @@ func TestProcessAttemptAutoMerge(t *testing.T) {
 				}
 				assert.Equal(t, wantSHA, gh.mergeSHA)
 			}
-			assert.Equal(t, tt.wantErrorLog, hasErrorLogWith(t, logs.Bytes(), "reserve_error", "merge_error"))
+
+			records := logRecords(t, logs.Bytes())
+			var errorKeys [][]string
+			mergedNow := false
+			for _, rec := range records {
+				switch rec["level"] {
+				case "ERROR":
+					errorKeys = append(errorKeys, attrKeys(rec))
+				case "INFO":
+					if rec["msg"] == "Merged PR right away because it can already be merged" {
+						assert.ElementsMatch(t, []string{"url", "reserve_error"}, attrKeys(rec))
+						mergedNow = true
+					}
+				}
+			}
+			if tt.wantErrorLog == nil {
+				assert.Empty(t, errorKeys)
+			} else if assert.Len(t, errorKeys, 1) {
+				assert.ElementsMatch(t, tt.wantErrorLog, errorKeys[0])
+			}
+			assert.Equal(t, tt.wantMergedNow, mergedNow)
 		})
 	}
 }
 
-// hasErrorLogWith reports whether one ERROR record in the JSON log has all the keys.
-func hasErrorLogWith(t *testing.T, log []byte, keys ...string) bool {
+// logRecords parses a JSON log, one record per line.
+func logRecords(t *testing.T, log []byte) []map[string]any {
 	t.Helper()
+	var records []map[string]any
 	for line := range bytes.SplitSeq(bytes.TrimSpace(log), []byte("\n")) {
 		if len(line) == 0 {
 			continue
 		}
 		var rec map[string]any
 		require.NoError(t, json.Unmarshal(line, &rec))
-		if rec["level"] != "ERROR" {
-			continue
-		}
-		found := true
-		for _, k := range keys {
-			if _, ok := rec[k]; !ok {
-				found = false
-			}
-		}
-		if found {
-			return true
+		records = append(records, rec)
+	}
+	return records
+}
+
+// attrKeys returns the keys of a log record other than time, level and msg.
+func attrKeys(rec map[string]any) []string {
+	var keys []string
+	for k := range rec {
+		if k != "time" && k != "level" && k != "msg" {
+			keys = append(keys, k)
 		}
 	}
-	return false
+	return keys
 }
 
 func TestNewAutoMergeMode(t *testing.T) {
+	prevCfg := cfg
+	t.Cleanup(func() { cfg = prevCfg })
 	tests := []struct {
 		env     string
 		want    string

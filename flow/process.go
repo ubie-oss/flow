@@ -171,14 +171,26 @@ func (f *Flow) processAttempt(ctx context.Context, client *github.Client, app *A
 }
 
 // reserveAutoMerge turns on auto-merge for pr. GitHub refuses that when pr can already be
-// merged, so it then merges pr right away. Both calls are pinned to the head commit that
-// flow pushed, so another commit pushed to the branch meanwhile is not merged.
+// merged, so only then it merges pr right away; any other refusal leaves pr open, because a
+// merge then could skip the required checks. Both calls are pinned to the head commit that
+// flow pushed, so another commit pushed to the branch meanwhile is not merged, and nothing
+// is called when that commit or the PR's node ID is unknown.
 // Failures are only logged.
 func reserveAutoMerge(ctx context.Context, client *github.Client, owner, repo string, pr *github.PullRequest) {
 	head := pr.GetHead().GetSHA()
+	if head == "" || pr.GetNodeID() == "" {
+		slog.Error("Cannot pin auto-merge to flow's commit; PR is left open",
+			"url", pr.GetHTMLURL(), "head_sha", head, "node_id", pr.GetNodeID())
+		return
+	}
+
 	reserveErr := gitbot.EnableAutoMerge(ctx, client, pr.GetNodeID(), "SQUASH", autoMergeCommitBody, head)
 	if reserveErr == nil {
 		slog.Info("Enabled auto-merge for PR", "url", pr.GetHTMLURL())
+		return
+	}
+	if !errors.Is(reserveErr, gitbot.ErrAlreadyMergeable) {
+		slog.Error("Could not enable auto-merge; PR is left open", "url", pr.GetHTMLURL(), "reserve_error", reserveErr)
 		return
 	}
 
@@ -191,7 +203,7 @@ func reserveAutoMerge(ctx context.Context, client *github.Client, owner, repo st
 			"url", pr.GetHTMLURL(), "reserve_error", reserveErr, "merge_error", mergeErr)
 		return
 	}
-	slog.Info("Merged PR right away because auto-merge could not be enabled",
+	slog.Info("Merged PR right away because it can already be merged",
 		"url", pr.GetHTMLURL(), "reserve_error", reserveErr)
 }
 

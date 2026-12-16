@@ -20,6 +20,25 @@ const enableAutoMergeMutation = `mutation($pullRequestId: ID!, $mergeMethod: Pul
   }
 }`
 
+// ErrAlreadyMergeable is wrapped by the error of EnableAutoMerge when GitHub refuses
+// auto-merge only because the pull request can be merged now.
+var ErrAlreadyMergeable = errors.New("the pull request can already be merged")
+
+// mergeableStatuses are the merge states GitHub names when it refuses auto-merge for a pull
+// request that can be merged now, e.g. "Pull request Pull request is in clean status".
+var mergeableStatuses = []string{"clean status", "unstable status", "has_hooks status"}
+
+// mergeableNow reports whether a GraphQL error message says the pull request can be merged now.
+func mergeableNow(msg string) bool {
+	msg = strings.ToLower(msg)
+	for _, s := range mergeableStatuses {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
 type graphQLRequest struct {
 	Query     string         `json:"query"`
 	Variables map[string]any `json:"variables"`
@@ -53,7 +72,8 @@ func (r *enableAutoMergeResponse) enabled() bool {
 // GitHub then merges it once its required checks and reviews pass.
 // mergeMethod is a GraphQL PullRequestMergeMethod: MERGE, SQUASH or REBASE.
 // When expectedHeadSHA is set, GitHub refuses the request if the pull request's head is another commit.
-// GitHub also refuses the request when the pull request can already be merged.
+// GitHub also refuses the request when the pull request can already be merged; the error then
+// wraps ErrAlreadyMergeable.
 // It returns an error unless the response shows auto-merge turned on.
 func EnableAutoMerge(ctx context.Context, client *github.Client, pullRequestNodeID, mergeMethod, commitBody, expectedHeadSHA string) error {
 	vars := map[string]any{
@@ -78,10 +98,16 @@ func EnableAutoMerge(ctx context.Context, client *github.Client, pullRequestNode
 	}
 	if len(resp.Errors) > 0 {
 		msgs := make([]string, 0, len(resp.Errors))
+		mergeable := true
 		for _, e := range resp.Errors {
 			msgs = append(msgs, e.Message)
+			mergeable = mergeable && mergeableNow(e.Message)
 		}
-		return fmt.Errorf("enablePullRequestAutoMerge: %w", errors.New(strings.Join(msgs, "; ")))
+		joined := strings.Join(msgs, "; ")
+		if mergeable {
+			return fmt.Errorf("enablePullRequestAutoMerge: %s: %w", joined, ErrAlreadyMergeable)
+		}
+		return fmt.Errorf("enablePullRequestAutoMerge: %w", errors.New(joined))
 	}
 	// An empty body or a null payload carries no error, but auto-merge is not confirmed either.
 	if !resp.enabled() {
