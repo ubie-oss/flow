@@ -28,6 +28,11 @@ const (
 	imageRewriteRegexTemplate            = "%s:(?<version>[a-zA-Z0-9-_+.]*)"
 	additionalRewriteKeysRegexTemplate   = "%s: +\"?(?<version>[a-zA-Z0-9-_+.]*)\"?"
 	additionalRewritePrefixRegexTemplate = "%s(?<version>[a-zA-Z0-9-_+.]*)"
+
+	// maxBranchSuffix is the largest number put at the end of a branch name.
+	// Images of the same source repository, env and version share the rest of the
+	// name, so this also limits how many of them can have an open PR at a time.
+	maxBranchSuffix = 50
 )
 
 // Merge commit regex.
@@ -55,13 +60,16 @@ func (f *Flow) getGitbotClient(ctx context.Context) (*github.Client, error) {
 }
 
 func (f *Flow) process(ctx context.Context, app *Application, version string) PullRequests {
-	var prs PullRequests
 	client, err := f.getGitbotClient(ctx)
 	if err != nil {
 		slog.Error("Failed to create GitHub client", "error", err)
-		return prs
+		return nil
 	}
+	return f.processManifests(ctx, client, app, version)
+}
 
+func (f *Flow) processManifests(ctx context.Context, client *github.Client, app *Application, version string) PullRequests {
+	var prs PullRequests
 	for _, manifest := range app.Manifests {
 		if !shouldProcess(manifest, version) {
 			continue
@@ -118,7 +126,7 @@ func (f *Flow) processAttempt(ctx context.Context, client *github.Client, app *A
 	release.SetBody(body)
 	release.SetAssignees(assignees)
 
-	err := release.Commit(ctx, client)
+	err := commitToFreeBranch(ctx, client, release, getBranchName(*app, manifest, version), attempt)
 	if err != nil {
 		slog.Error("Error committing", "error", err)
 		return err
@@ -163,6 +171,19 @@ func (f *Flow) processAttempt(ctx context.Context, client *github.Client, app *A
 		}
 	}
 	return nil
+}
+
+// commitToFreeBranch commits the release to its branch. While that branch is
+// taken, it moves on to the next suffix, so that each image gets its own PR.
+func commitToFreeBranch(ctx context.Context, client *github.Client, release gitbot.Release, branchName string, suffix int) error {
+	for {
+		err := release.Commit(ctx, client)
+		if !errors.Is(err, gitbot.ErrBranchExists) || suffix >= maxBranchSuffix {
+			return err
+		}
+		suffix++
+		release.GetRepo().CommitBranch = fmt.Sprintf("%s-%d", branchName, suffix)
+	}
 }
 
 func shouldProcess(m Manifest, version string) bool {

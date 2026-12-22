@@ -2,25 +2,50 @@ package gitbot
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/dlclark/regexp2"
 	"github.com/google/go-github/v75/github"
 )
 
-func (r *release) getRef(ctx context.Context, client *github.Client) (ref *github.Reference, err error) {
-	if ref, _, err = client.Git.GetRef(ctx, r.repo.SourceOwner, r.repo.SourceRepo, "refs/heads/"+r.repo.CommitBranch); err == nil {
-		return ref, nil
-	}
+// ErrBranchExists is returned by Commit when the branch to create already exists.
+var ErrBranchExists = errors.New("branch already exists")
 
-	var baseRef *github.Reference
-	if baseRef, _, err = client.Git.GetRef(ctx, r.repo.SourceOwner, r.repo.SourceRepo, "refs/heads/"+r.repo.BaseBranch); err != nil {
+// getRef returns the reference to commit to: the base branch itself when
+// committing without a PR, otherwise a newly created branch.
+//
+// An existing branch is never reused. It may already have an open PR for
+// another image of the same source repository, and adding a commit to it would
+// change that PR after it was reviewed or queued to be merged.
+func (r *release) getRef(ctx context.Context, client *github.Client) (*github.Reference, error) {
+	baseRef, _, err := client.Git.GetRef(ctx, r.repo.SourceOwner, r.repo.SourceRepo, "refs/heads/"+r.repo.BaseBranch)
+	if err != nil {
 		return nil, err
 	}
+	if r.repo.CommitBranch == r.repo.BaseBranch {
+		return baseRef, nil
+	}
+
 	newRef := github.CreateRef{Ref: "refs/heads/" + r.repo.CommitBranch, SHA: *baseRef.Object.SHA}
-	ref, _, err = client.Git.CreateRef(ctx, r.repo.SourceOwner, r.repo.SourceRepo, newRef)
+	ref, _, err := client.Git.CreateRef(ctx, r.repo.SourceOwner, r.repo.SourceRepo, newRef)
+	if isAlreadyExists(err) {
+		return nil, fmt.Errorf("%w: %s", ErrBranchExists, r.repo.CommitBranch)
+	}
 	return ref, err
+}
+
+// isAlreadyExists reports whether GitHub refused to create a reference because
+// there is one with the same name.
+func isAlreadyExists(err error) bool {
+	var res *github.ErrorResponse
+	return errors.As(err, &res) && res.Response != nil &&
+		res.Response.StatusCode == http.StatusUnprocessableEntity &&
+		strings.Contains(res.Message, "already exists")
 }
 
 func (r *release) makeChange(ctx context.Context, client *github.Client, filePath, regexText string, evaluator regexp2.MatchEvaluator) {
